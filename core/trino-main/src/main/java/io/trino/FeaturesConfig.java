@@ -129,7 +129,7 @@ public class FeaturesConfig
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
     private boolean vectorizedExpressionsEnabled;
-    private boolean flatAggregationStateEnabled;
+    private boolean flatAggregationStateEnabled = true;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
