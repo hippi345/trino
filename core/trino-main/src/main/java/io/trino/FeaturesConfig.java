@@ -129,6 +129,7 @@ public class FeaturesConfig
     private boolean columnarFilterEvaluationEnabled = true;
     private boolean columnarProjectionEnabled = true;
     private boolean vectorizedExpressionsEnabled;
+    private boolean flatAggregationStateEnabled;
     private boolean adaptiveFilterReorderingEnabled = true;
     private boolean flatSortBufferEnabled = true;
 
@@ -565,6 +566,19 @@ public class FeaturesConfig
     public FeaturesConfig setVectorizedExpressionsEnabled(boolean vectorizedExpressionsEnabled)
     {
         this.vectorizedExpressionsEnabled = vectorizedExpressionsEnabled;
+        return this;
+    }
+
+    public boolean isFlatAggregationStateEnabled()
+    {
+        return flatAggregationStateEnabled;
+    }
+
+    @Config("experimental.flat-aggregation-state.enabled")
+    @ConfigDescription("Store the fixed-width state of hash aggregations with at least two fixed-width aggregations flat, in one row per group")
+    public FeaturesConfig setFlatAggregationStateEnabled(boolean flatAggregationStateEnabled)
+    {
+        this.flatAggregationStateEnabled = flatAggregationStateEnabled;
         return this;
     }
 
