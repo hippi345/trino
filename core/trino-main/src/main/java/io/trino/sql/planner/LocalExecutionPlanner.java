@@ -1301,7 +1301,9 @@ public class LocalExecutionPlanner
                     spillerFactory,
                     orderingCompiler,
                     ImmutableList.of(),
-                    new RegularPartitionerSupplier());
+                    new RegularPartitionerSupplier(),
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
         }
@@ -1568,7 +1570,9 @@ public class LocalExecutionPlanner
                     node.getMeasures().values().stream()
                             .map(Measure::getType)
                             .collect(toImmutableList()),
-                    partitionerSupplier);
+                    partitionerSupplier,
+                    isFlatSortBufferEnabled(session),
+                    flatSortCodecCompiler);
 
             return new PhysicalOperation(operatorFactory, outputMappings.buildOrThrow(), source);
         }
