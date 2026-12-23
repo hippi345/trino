@@ -58,6 +58,7 @@ public class TestingScyllaServer
     public TestingScyllaServer(String version)
     {
         container = new GenericContainer<>("scylladb/scylla:" + version)
+                .withCommand("--smp", "1", "--memory", "750M", "--overprovisioned", "1")
                 .withExposedPorts(PORT);
         container.start();
 

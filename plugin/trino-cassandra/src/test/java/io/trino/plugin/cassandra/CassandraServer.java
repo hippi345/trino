@@ -80,6 +80,8 @@ public class CassandraServer
 
         this.dockerContainer = new CassandraContainer(imageName)
                 .withCopyFileToContainer(forHostPath(prepareCassandraYaml(configFileName)), configPath)
+                .withEnv("MAX_HEAP_SIZE", "1G")
+                .withEnv("HEAP_NEWSIZE", "256M")
                 .withEnv(environmentVariables)
                 .withStartupTimeout(java.time.Duration.ofMinutes(10))
                 // TODO: https://github.com/testcontainers/testcontainers-java/issues/9337
