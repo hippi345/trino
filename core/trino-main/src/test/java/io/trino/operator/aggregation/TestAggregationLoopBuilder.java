@@ -96,37 +96,40 @@ public class TestAggregationLoopBuilder
     public void testSelectAll()
             throws Throwable
     {
-        AggregationMask mask = AggregationMask.createSelectAll(5);
-        for (TestParameter keyBlock : keyBlocks) {
-            for (TestParameter valueBlock : valueBlocks) {
-                InvocationList invocationList = new InvocationList();
-                loop.invokeExact(mask, invocationList, keyBlock.inputBlock(), valueBlock.inputBlock(), LAMBDA_A, LAMBDA_B);
-                assertThat(invocationList.getInvocations()).isEqualTo(buildExpectedInvocation(keyBlock, valueBlock, mask).getInvocations());
-            }
-        }
+        assertLoop(AggregationMask.createSelectAll(5));
     }
 
     @Test
     public void testMasked()
             throws Throwable
     {
-        AggregationMask mask = AggregationMask.createSelectedPositions(5, new int[] {1, 2, 4}, 3);
-        for (TestParameter keyBlock : keyBlocks) {
-            for (TestParameter valueBlock : valueBlocks) {
-                InvocationList invocationList = new InvocationList();
-                loop.invokeExact(mask, invocationList, keyBlock.inputBlock(), valueBlock.inputBlock(), LAMBDA_A, LAMBDA_B);
-                assertThat(invocationList.getInvocations()).isEqualTo(buildExpectedInvocation(keyBlock, valueBlock, mask).getInvocations());
+        assertLoop(AggregationMask.createSelectedPositions(5, new int[] {1, 2, 4}, 3));
+    }
+
+    // the loop adds the selected positions of every range, including the empty ones and the whole page
+    private void assertLoop(AggregationMask mask)
+            throws Throwable
+    {
+        for (int fromPosition = 0; fromPosition <= mask.getPositionCount(); fromPosition++) {
+            for (int toPosition = fromPosition; toPosition <= mask.getPositionCount(); toPosition++) {
+                for (TestParameter keyBlock : keyBlocks) {
+                    for (TestParameter valueBlock : valueBlocks) {
+                        InvocationList invocationList = new InvocationList();
+                        loop.invokeExact(mask, fromPosition, toPosition, invocationList, keyBlock.inputBlock(), valueBlock.inputBlock(), LAMBDA_A, LAMBDA_B);
+                        assertThat(invocationList.getInvocations()).isEqualTo(buildExpectedInvocation(keyBlock, valueBlock, mask, fromPosition, toPosition).getInvocations());
+                    }
+                }
             }
         }
     }
 
-    private static InvocationList buildExpectedInvocation(TestParameter keyBlock, TestParameter valueBlock, AggregationMask mask)
+    private static InvocationList buildExpectedInvocation(TestParameter keyBlock, TestParameter valueBlock, AggregationMask mask, int fromPosition, int toPosition)
     {
         InvocationList invocationList = new InvocationList();
         int[] keyPositions = keyBlock.invokedPositions();
         int[] valuePositions = valueBlock.invokedPositions();
         if (mask.isSelectAll()) {
-            for (int position = 0; position < keyPositions.length; position++) {
+            for (int position = fromPosition; position < toPosition; position++) {
                 invocationList.add(keyBlock.invokedBlock(), keyPositions[position], valueBlock.invokedBlock(), valuePositions[position], LAMBDA_A, LAMBDA_B);
             }
         }
@@ -134,7 +137,9 @@ public class TestAggregationLoopBuilder
             int[] selectedPositions = mask.getSelectedPositions();
             for (int i = 0; i < mask.getSelectedPositionCount(); i++) {
                 int position = selectedPositions[i];
-                invocationList.add(keyBlock.invokedBlock(), keyPositions[position], valueBlock.invokedBlock(), valuePositions[position], LAMBDA_A, LAMBDA_B);
+                if (position >= fromPosition && position < toPosition) {
+                    invocationList.add(keyBlock.invokedBlock(), keyPositions[position], valueBlock.invokedBlock(), valuePositions[position], LAMBDA_A, LAMBDA_B);
+                }
             }
         }
         return invocationList;

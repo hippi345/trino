@@ -463,6 +463,17 @@ public final class AccumulatorCompiler
         Parameter mask = arg("mask", AggregationMask.class);
         parameters.add(mask);
 
+        BytecodeExpression fromPosition = constantInt(0);
+        BytecodeExpression toPosition = mask.invoke("getPositionCount", int.class);
+        if (grouped) {
+            Parameter fromPositionParameter = arg("fromPosition", int.class);
+            parameters.add(fromPositionParameter);
+            fromPosition = fromPositionParameter;
+            Parameter toPositionParameter = arg("toPosition", int.class);
+            parameters.add(toPositionParameter);
+            toPosition = toPositionParameter;
+        }
+
         MethodDefinition method = definition.declareMethod(a(PUBLIC), "addInput", type(void.class), parameters.build());
         Scope scope = method.getScope();
         BytecodeBlock body = method.getBody();
@@ -488,6 +499,8 @@ public final class AccumulatorCompiler
                 parameterVariables,
                 lambdaProviderFields,
                 mask,
+                fromPosition,
+                toPosition,
                 callSiteBinder,
                 grouped);
 
@@ -608,6 +621,8 @@ public final class AccumulatorCompiler
             List<Variable> parameterVariables,
             List<FieldDefinition> lambdaProviderFields,
             Variable mask,
+            BytecodeExpression fromPosition,
+            BytecodeExpression toPosition,
             CallSiteBinder callSiteBinder,
             boolean grouped)
     {
@@ -619,6 +634,8 @@ public final class AccumulatorCompiler
 
             ImmutableList.Builder<BytecodeExpression> parameters = ImmutableList.builder();
             parameters.add(mask);
+            parameters.add(fromPosition);
+            parameters.add(toPosition);
             if (grouped) {
                 parameters.add(scope.getVariable("groupIds"));
             }
@@ -637,20 +654,20 @@ public final class AccumulatorCompiler
 
         // For-loop over rows
         Variable positionVariable = scope.declareVariable(int.class, "position");
-        Variable rowsVariable = scope.declareVariable(int.class, "rows");
+        Variable endVariable = scope.declareVariable(int.class, "end");
         Variable selectedPositionsArrayVariable = scope.declareVariable(int[].class, "selectedPositionsArray");
         Variable selectedPositionVariable = scope.declareVariable(int.class, "selectedPosition");
 
         BytecodeBlock block = new BytecodeBlock()
-                .initializeVariable(rowsVariable)
+                .initializeVariable(endVariable)
                 .initializeVariable(selectedPositionVariable)
                 .initializeVariable(positionVariable);
 
         ForLoop selectAllLoop = new ForLoop()
                 .initialize(new BytecodeBlock()
-                        .append(rowsVariable.set(mask.invoke("getPositionCount", int.class)))
-                        .append(positionVariable.set(constantInt(0))))
-                .condition(BytecodeExpressions.lessThan(positionVariable, rowsVariable))
+                        .append(endVariable.set(toPosition))
+                        .append(positionVariable.set(fromPosition)))
+                .condition(BytecodeExpressions.lessThan(positionVariable, endVariable))
                 .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
                 .body(generateInvokeInputFunction(
                         scope,
@@ -664,10 +681,10 @@ public final class AccumulatorCompiler
 
         ForLoop selectedPositionsLoop = new ForLoop()
                 .initialize(new BytecodeBlock()
-                        .append(rowsVariable.set(mask.invoke("getSelectedPositionCount", int.class)))
+                        .append(endVariable.set(mask.invoke("countSelectedPositionsBefore", int.class, toPosition)))
                         .append(selectedPositionsArrayVariable.set(mask.invoke("getSelectedPositions", int[].class)))
-                        .append(positionVariable.set(constantInt(0))))
-                .condition(BytecodeExpressions.lessThan(positionVariable, rowsVariable))
+                        .append(positionVariable.set(mask.invoke("countSelectedPositionsBefore", int.class, fromPosition))))
+                .condition(BytecodeExpressions.lessThan(positionVariable, endVariable))
                 .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
                 .body(new BytecodeBlock()
                         .append(selectedPositionVariable.set(selectedPositionsArrayVariable.getElement(positionVariable)))
@@ -811,7 +828,13 @@ public final class AccumulatorCompiler
         }
         loopBody.append(invoke(callSiteBinder.bind(combineFunction.get()), "combine", combineArguments));
 
-        body.append(generateBlockNonNullPositionForLoop(scope, position, loopBody))
+        BytecodeExpression fromPosition = constantInt(0);
+        BytecodeExpression toPosition = scope.getVariable("block").invoke("getPositionCount", int.class);
+        if (grouped) {
+            fromPosition = scope.getVariable("fromPosition");
+            toPosition = scope.getVariable("toPosition");
+        }
+        body.append(generateBlockNonNullPositionForLoop(scope, position, fromPosition, toPosition, loopBody))
                 .ret();
     }
 
@@ -831,6 +854,10 @@ public final class AccumulatorCompiler
             parameters.add(arg("groupIds", int[].class));
         }
         parameters.add(arg("block", Block.class));
+        if (grouped) {
+            parameters.add(arg("fromPosition", int.class));
+            parameters.add(arg("toPosition", int.class));
+        }
 
         return definition.declareMethod(
                 a(PUBLIC),
@@ -840,16 +867,19 @@ public final class AccumulatorCompiler
     }
 
     // Generates a for-loop with a local variable named "position" defined, with the current position in the block,
-    // loopBody will only be executed for non-null positions in the Block
-    private static BytecodeBlock generateBlockNonNullPositionForLoop(Scope scope, Variable positionVariable, BytecodeBlock loopBody)
+    // loopBody will only be executed for non-null positions in the Block from fromPosition, inclusive, to toPosition, exclusive
+    private static BytecodeBlock generateBlockNonNullPositionForLoop(
+            Scope scope,
+            Variable positionVariable,
+            BytecodeExpression fromPosition,
+            BytecodeExpression toPosition,
+            BytecodeBlock loopBody)
     {
-        Variable rowsVariable = scope.declareVariable(int.class, "rows");
+        Variable endVariable = scope.declareVariable(int.class, "end");
         Variable blockVariable = scope.getVariable("block");
 
         BytecodeBlock block = new BytecodeBlock()
-                .append(blockVariable)
-                .invokeInterface(Block.class, "getPositionCount", int.class)
-                .putVariable(rowsVariable);
+                .append(endVariable.set(toPosition));
 
         IfStatement ifStatement = new IfStatement("if(!block.isNull(position))")
                 .condition(new BytecodeBlock()
@@ -859,10 +889,10 @@ public final class AccumulatorCompiler
                 .ifFalse(loopBody);
 
         block.append(new ForLoop()
-                .initialize(positionVariable.set(constantInt(0)))
+                .initialize(positionVariable.set(fromPosition))
                 .condition(new BytecodeBlock()
                         .append(positionVariable)
-                        .append(rowsVariable)
+                        .append(endVariable)
                         .invokeStatic(CompilerOperations.class, "lessThan", boolean.class, int.class, int.class))
                 .update(new BytecodeBlock().incrementVariable(positionVariable, (byte) 1))
                 .body(ifStatement));
