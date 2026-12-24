@@ -4166,12 +4166,12 @@ public class LocalExecutionPlanner
         }
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(Session session)
+    public static int getPartitionedWriterCountBasedOnMemory(Session session)
     {
         return getPartitionedWriterCountBasedOnMemory(getTaskMaxWriterCount(session), session);
     }
 
-    private int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
+    private static int getPartitionedWriterCountBasedOnMemory(int partitionedWriterCount, Session session)
     {
         return min(partitionedWriterCount, previousPowerOfTwo(getMaxWritersBasedOnMemory(session)));
     }
@@ -4217,7 +4217,7 @@ public class LocalExecutionPlanner
         return new PageChannelSelector(channels);
     }
 
-    private static Page validateSpooledLayoutProcessor(Page page)
+    public static Page validateSpooledLayoutProcessor(Page page)
     {
         verify(page.getPositionCount() > 0, "Expected at least one position in spooled metadata block");
         verify(page.getChannelCount() == 1, "Expected a single output channel when spooling");
