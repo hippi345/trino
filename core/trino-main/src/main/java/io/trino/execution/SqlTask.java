@@ -13,6 +13,7 @@
  */
 package io.trino.execution;
 
+import com.google.common.annotations.VisibleForTesting;
 import com.google.common.collect.ImmutableList;
 import com.google.common.collect.ImmutableSet;
 import com.google.common.util.concurrent.Futures;
@@ -60,18 +61,21 @@ import java.util.Optional;
 import java.util.OptionalInt;
 import java.util.Set;
 import java.util.SplittableRandom;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.function.Consumer;
+import java.util.function.UnaryOperator;
 
 import static com.google.common.base.Preconditions.checkArgument;
 import static com.google.common.base.Preconditions.checkState;
 import static com.google.common.base.Verify.verify;
 import static com.google.common.util.concurrent.Futures.immediateFuture;
 import static com.google.common.util.concurrent.MoreExecutors.directExecutor;
+import static com.google.common.util.concurrent.Uninterruptibles.awaitUninterruptibly;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.airlift.units.Duration.succinctDuration;
 import static io.trino.execution.DynamicFiltersCollector.INITIAL_DYNAMIC_FILTERS_VERSION;
@@ -124,6 +128,8 @@ public class SqlTask
     private final AtomicReference<String> traceToken = new AtomicReference<>();
     private final AtomicReference<Set<CatalogHandle>> catalogs = new AtomicReference<>();
     private final AtomicBoolean catalogsLoaded = new AtomicBoolean(false);
+    private final AtomicBoolean outputBufferCleanupStarted = new AtomicBoolean();
+    private final CountDownLatch outputBufferCleanupDone = new CountDownLatch(1);
 
     public static SqlTask createSqlTask(
             TaskId taskId,
@@ -140,7 +146,53 @@ public class SqlTask
             ExchangeManagerRegistry exchangeManagerRegistry,
             CounterStat failedTasks)
     {
-        SqlTask sqlTask = new SqlTask(taskId, location, nodeId, queryContext, tracer, sqlTaskExecutionFactory, taskNotificationExecutor, onPlan, maxBufferSize, maxBroadcastBufferSize, exchangeManagerRegistry);
+        return createSqlTask(
+                taskId,
+                location,
+                nodeId,
+                queryContext,
+                tracer,
+                sqlTaskExecutionFactory,
+                taskNotificationExecutor,
+                onPlan,
+                onDone,
+                maxBufferSize,
+                maxBroadcastBufferSize,
+                exchangeManagerRegistry,
+                failedTasks,
+                UnaryOperator.identity());
+    }
+
+    @VisibleForTesting
+    static SqlTask createSqlTask(
+            TaskId taskId,
+            URI location,
+            String nodeId,
+            QueryContext queryContext,
+            Tracer tracer,
+            SqlTaskExecutionFactory sqlTaskExecutionFactory,
+            ExecutorService taskNotificationExecutor,
+            Consumer<PlanFragment> onPlan,
+            Consumer<SqlTask> onDone,
+            DataSize maxBufferSize,
+            DataSize maxBroadcastBufferSize,
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            CounterStat failedTasks,
+            UnaryOperator<OutputBuffer> outputBufferWrapper)
+    {
+        SqlTask sqlTask = new SqlTask(
+                taskId,
+                location,
+                nodeId,
+                queryContext,
+                tracer,
+                sqlTaskExecutionFactory,
+                taskNotificationExecutor,
+                onPlan,
+                maxBufferSize,
+                maxBroadcastBufferSize,
+                exchangeManagerRegistry,
+                outputBufferWrapper);
         sqlTask.initialize(onDone, failedTasks);
         return sqlTask;
     }
@@ -156,7 +208,8 @@ public class SqlTask
             Consumer<PlanFragment> onPlan,
             DataSize maxBufferSize,
             DataSize maxBroadcastBufferSize,
-            ExchangeManagerRegistry exchangeManagerRegistry)
+            ExchangeManagerRegistry exchangeManagerRegistry,
+            UnaryOperator<OutputBuffer> outputBufferWrapper)
     {
         this.taskId = requireNonNull(taskId, "taskId is null");
         this.onPlan = requireNonNull(onPlan, "onPlan is null");
@@ -169,7 +222,7 @@ public class SqlTask
         this.taskNotificationExecutor = requireNonNull(taskNotificationExecutor, "taskNotificationExecutor is null");
         requireNonNull(maxBufferSize, "maxBufferSize is null");
 
-        outputBuffer = new LazyOutputBuffer(
+        OutputBuffer lazyOutputBuffer = new LazyOutputBuffer(
                 taskId,
                 taskInstanceId,
                 taskNotificationExecutor,
@@ -180,6 +233,7 @@ public class SqlTask
                 Lazy.from(() -> queryContext.getTaskContextByTaskId(taskId).aggregateUserMemoryContext().newLocalMemoryContext(LazyOutputBuffer.class.getSimpleName())),
                 this::notifyStatusChanged,
                 exchangeManagerRegistry);
+        outputBuffer = outputBufferWrapper.apply(lazyOutputBuffer);
         taskStateMachine = new TaskStateMachine(taskId, taskNotificationExecutor);
     }
 
@@ -189,22 +243,29 @@ public class SqlTask
         requireNonNull(onDone, "onDone is null");
         requireNonNull(failedTasks, "failedTasks is null");
 
-        AtomicBoolean outputBufferCleanedUp = new AtomicBoolean();
         taskStateMachine.addStateChangeListener(newState -> {
             taskSpan.get().addEvent("task_state", Attributes.of(
                     TrinoAttributes.EVENT_STATE, newState.toString()));
 
             if (newState.isTerminatingOrDone()) {
                 if (newState.isTerminating()) {
+                    boolean noExecution;
                     // This section must be synchronized to lock out any threads that might be attempting to create a SqlTaskExecution
                     synchronized (taskHolderLock) {
-                        // If a SqlTaskExecution exists, it decides when termination is complete. Otherwise, we can mark termination completed immediately
-                        if (taskHolderReference.get().getTaskExecution() == null) {
-                            taskStateMachine.terminationComplete();
-                        }
+                        // If a SqlTaskExecution exists, it decides when termination is complete
+                        noExecution = taskHolderReference.get().getTaskExecution() == null;
+                    }
+                    // destroy and abort run buffer and exchange sink code and complete pending result reads inline; keep that work off taskHolderLock, which serializes execution creation
+                    cleanupOutputBuffer(newState);
+                    // Without an execution, mark termination complete once the output buffer is cleaned up
+                    if (noExecution) {
+                        taskStateMachine.terminationComplete();
                     }
                 }
                 else if (newState.isDone()) {
+                    // Clean up the output buffer before freezing final task info. Once an execution exists, it can complete termination while the terminating notification is still cleaning up, so this may wait for that cleanup
+                    cleanupOutputBuffer(newState);
+
                     // Update failed tasks counter
                     if (newState == FAILED) {
                         failedTasks.update(1);
@@ -223,7 +284,7 @@ public class SqlTask
                             finished = true;
                         }
                     }
-                    // Successfully set the final task info, cleanup the output buffer and call the completion handler
+                    // Final task info is set; call the completion handler
                     if (finished) {
                         try {
                             onDone.accept(this);
@@ -231,16 +292,6 @@ public class SqlTask
                         catch (Exception e) {
                             log.warn(e, "Error running task cleanup callback %s", SqlTask.this.taskId);
                         }
-                    }
-                }
-                // make sure buffers are cleaned up
-                if (outputBufferCleanedUp.compareAndSet(false, true)) {
-                    switch (newState) {
-                        // don't close buffers for a failed query
-                        // closed buffers signal to upstream tasks that everything finished cleanly
-                        case FAILED, FAILING, ABORTED, ABORTING -> outputBuffer.abort();
-                        case FINISHED, CANCELED, CANCELING -> outputBuffer.destroy();
-                        default -> throw new IllegalStateException(format("Invalid state for output buffer destruction: %s", newState));
                     }
                 }
             }
@@ -254,6 +305,30 @@ public class SqlTask
                 taskSpan.get().end();
             }
         });
+    }
+
+    private void cleanupOutputBuffer(TaskState newState)
+    {
+        if (outputBufferCleanupStarted.compareAndSet(false, true)) {
+            try {
+                switch (newState) {
+                    // don't close buffers for a failed query
+                    // closed buffers signal to upstream tasks that everything finished cleanly
+                    case FAILED, FAILING, ABORTED, ABORTING -> outputBuffer.abort();
+                    case FINISHED, CANCELED, CANCELING -> outputBuffer.destroy();
+                    default -> throw new IllegalStateException(format("Invalid state for output buffer destruction: %s", newState));
+                }
+            }
+            catch (Throwable e) {
+                log.warn(e, "Error cleaning up output buffer for task %s", taskId);
+            }
+            finally {
+                outputBufferCleanupDone.countDown();
+            }
+        }
+        else {
+            awaitUninterruptibly(outputBufferCleanupDone);
+        }
     }
 
     public SqlTaskIoTotals getIoTotals()
