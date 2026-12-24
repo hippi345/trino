@@ -295,9 +295,9 @@ public final class FlatSortCodecCompiler
      * which size the output pages: the bytes of every string, including a short string kept in its slot, of packed
      * values, and of the variable parts of generic values.
      */
-    record CompiledSort(FlatSortRowLayout rowLayout, FlatSortKeyLayout keyLayout, FlatSortCodec codec, List<MethodHandle> measureColumns, List<MethodHandle> ingestColumns)
+    public record CompiledSort(FlatSortRowLayout rowLayout, FlatSortKeyLayout keyLayout, FlatSortCodec codec, List<MethodHandle> measureColumns, List<MethodHandle> ingestColumns)
     {
-        CompiledSort
+        public CompiledSort
         {
             requireNonNull(rowLayout, "rowLayout is null");
             requireNonNull(keyLayout, "keyLayout is null");
@@ -350,7 +350,7 @@ public final class FlatSortCodecCompiler
      * The compiled specification, or empty when a sort key is a ROW or ARRAY or the codec cannot be generated, so the
      * rows must be sorted another way.
      */
-    Optional<CompiledSort> compile(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
+    public Optional<CompiledSort> compile(List<Type> types, List<Integer> sortChannels, List<SortOrder> sortOrders)
     {
         // a ROW or ARRAY key is compared by reading each value back into a block, which allocates on every comparison
         if (sortChannels.stream().map(types::get).anyMatch(type -> type instanceof RowType || type instanceof ArrayType)) {

@@ -67,7 +67,7 @@ import static java.util.Collections.emptyIterator;
  * and the output pages are not counted. Output pages are bounded like those of {@code PagesIndex.getSortedPages()}: a
  * page ends with the row that brings it to {@link io.trino.spi.block.PageBuilderStatus#DEFAULT_MAX_PAGE_SIZE_IN_BYTES}.
  */
-final class FlatSortBuffer
+public final class FlatSortBuffer
         implements SegmentEncoder
 {
     private static final int INSTANCE_SIZE = instanceSize(FlatSortBuffer.class);
@@ -105,7 +105,7 @@ final class FlatSortBuffer
     private boolean sorted;
     private boolean released;
 
-    FlatSortBuffer(CompiledSort compiledSort)
+    public FlatSortBuffer(CompiledSort compiledSort)
     {
         this(compiledSort, SMALL_SORT_MAX_ENTRIES);
     }
