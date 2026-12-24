@@ -108,6 +108,7 @@ import io.trino.operator.aggregation.DistinctAccumulatorFactory;
 import io.trino.operator.aggregation.DistinctWindowAccumulator;
 import io.trino.operator.aggregation.OrderedAccumulatorFactory;
 import io.trino.operator.aggregation.OrderedWindowAccumulator;
+import io.trino.operator.aggregation.builder.FusedAggregationCompiler;
 import io.trino.operator.aggregation.partial.PartialAggregationController;
 import io.trino.operator.exchange.LocalExchange;
 import io.trino.operator.exchange.LocalExchangeSinkOperator.LocalExchangeSinkOperatorFactory;
@@ -447,6 +448,7 @@ public class LocalExecutionPlanner
     private final PagesIndex.Factory pagesIndexFactory;
     private final JoinCompiler joinCompiler;
     private final FlatHashStrategyCompiler hashStrategyCompiler;
+    private final FusedAggregationCompiler fusedAggregationCompiler;
     private final OrderingCompiler orderingCompiler;
     private final FlatSortCodecCompiler flatSortCodecCompiler;
     private final int maxDistinctValuesPerDriver;
@@ -495,6 +497,7 @@ public class LocalExecutionPlanner
             PagesIndex.Factory pagesIndexFactory,
             JoinCompiler joinCompiler,
             FlatHashStrategyCompiler hashStrategyCompiler,
+            FusedAggregationCompiler fusedAggregationCompiler,
             OrderingCompiler orderingCompiler,
             FlatSortCodecCompiler flatSortCodecCompiler,
             DynamicFilterConfig dynamicFilterConfig,
@@ -530,6 +533,7 @@ public class LocalExecutionPlanner
         this.pagesIndexFactory = requireNonNull(pagesIndexFactory, "pagesIndexFactory is null");
         this.joinCompiler = requireNonNull(joinCompiler, "joinCompiler is null");
         this.hashStrategyCompiler = requireNonNull(hashStrategyCompiler, "hashStrategyCompiler is null");
+        this.fusedAggregationCompiler = requireNonNull(fusedAggregationCompiler, "fusedAggregationCompiler is null");
         this.orderingCompiler = requireNonNull(orderingCompiler, "orderingCompiler is null");
         this.flatSortCodecCompiler = requireNonNull(flatSortCodecCompiler, "flatSortCodecCompiler is null");
         this.maxDistinctValuesPerDriver = dynamicFilterConfig.getMaxDistinctValuesPerDriver();
@@ -4221,6 +4225,7 @@ public class LocalExecutionPlanner
                     unspillMemoryLimit,
                     spillerFactory,
                     hashStrategyCompiler,
+                    fusedAggregationCompiler,
                     createPartialAggregationController(maxPartialAggregationMemorySize, step, session));
         }
     }
