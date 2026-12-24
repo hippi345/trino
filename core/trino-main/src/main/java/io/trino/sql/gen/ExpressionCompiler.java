@@ -14,11 +14,13 @@
 package io.trino.sql.gen;
 
 import com.google.common.annotations.VisibleForTesting;
+import com.google.common.collect.ImmutableList;
 import com.google.inject.Inject;
 import io.trino.Session;
 import io.trino.operator.project.PageFilter;
 import io.trino.operator.project.PageProcessor;
 import io.trino.operator.project.PageProjection;
+import io.trino.operator.project.PageProjectionGroup;
 import io.trino.spi.connector.DynamicFilter;
 import io.trino.sql.gen.columnar.ColumnarFilterCompiler;
 import io.trino.sql.gen.columnar.DynamicPageFilter;
@@ -102,6 +104,14 @@ public class ExpressionCompiler
                 .map(projection -> pageFunctionCompiler.compileProjection(projection, layout, charVarcharCoercion, classNameSuffix, columnarProjectionEnabled, vectorizedExpressionsEnabled))
                 .collect(toImmutableList());
 
+        List<Supplier<PageProjectionGroup>> projectionGroupSuppliers;
+        if (columnarProjectionEnabled && vectorizedExpressionsEnabled) {
+            projectionGroupSuppliers = pageFunctionCompiler.compileProjectionGroups(projections, layout, charVarcharCoercion);
+        }
+        else {
+            projectionGroupSuppliers = ImmutableList.of();
+        }
+
         Optional<Supplier<PageFilter>> finalFilterFunctionSupplier = filterFunctionSupplier;
         return dynamicFilter -> {
             Optional<FilterEvaluator> filterEvaluator = columnarFilterEvaluatorSupplier.map(Supplier::get);
@@ -113,9 +123,12 @@ public class ExpressionCompiler
             List<PageProjection> pageProjections = pageProjectionSuppliers.stream()
                     .map(Supplier::get)
                     .collect(toImmutableList());
+            List<PageProjectionGroup> projectionGroups = projectionGroupSuppliers.stream()
+                    .map(Supplier::get)
+                    .collect(toImmutableList());
             Optional<Supplier<FilterEvaluator>> dynamicFilterSupplier = dynamicPageFilter
                     .map(pageFilter -> () -> pageFilter.createDynamicPageFilterEvaluator(columnarFilterCompiler, dynamicFilter).get());
-            return new PageProcessor(filterEvaluator, dynamicFilterSupplier, pageProjections, initialBatchSize);
+            return new PageProcessor(filterEvaluator, dynamicFilterSupplier, pageProjections, projectionGroups, initialBatchSize);
         };
     }
 
