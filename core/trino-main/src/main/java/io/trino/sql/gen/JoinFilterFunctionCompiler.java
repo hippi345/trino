@@ -131,7 +131,7 @@ public class JoinFilterFunctionCompiler
         return new IsolatedJoinFilterFunctionFactory(internalJoinFilterFunction);
     }
 
-    private Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression filterExpression, Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
+    public Class<? extends InternalJoinFilterFunction> compileInternalJoinFilterFunction(Expression filterExpression, Expression canonicalFilter, Map<Symbol, Integer> layout, int leftBlocksSize, CharVarcharCoercion charVarcharCoercion)
     {
         try {
             // the canonical filter preserves the constant nodes of the original filter, so the
@@ -299,7 +299,7 @@ public class JoinFilterFunctionCompiler
      * This matches the old RowExpression behavior where InputReferenceExpression
      * used field indices, not names.
      */
-    private static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
+    public static Expression canonicalizeReferences(Expression expression, Map<Symbol, Integer> layout)
     {
         return ExpressionTreeRewriter.rewriteWith(new ExpressionRewriter<>()
         {
