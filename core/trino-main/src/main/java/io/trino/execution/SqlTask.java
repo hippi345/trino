@@ -39,6 +39,7 @@ import io.trino.execution.buffer.LazyOutputBuffer;
 import io.trino.execution.buffer.OutputBuffer;
 import io.trino.execution.buffer.OutputBuffers;
 import io.trino.execution.buffer.PipelinedOutputBuffers;
+import io.trino.execution.v2.memory.V2TaskMemory;
 import io.trino.memory.QueryContext;
 import io.trino.operator.PipelineContext;
 import io.trino.operator.PipelineStatus;
@@ -263,13 +264,32 @@ public class SqlTask
                     }
                 }
                 else if (newState.isDone()) {
-                    // Clean up the output buffer before freezing final task info. Once an execution exists, it can complete termination while the terminating notification is still cleaning up, so this may wait for that cleanup
+                    // Clean up the output buffer before closing V2 task memory and freezing final task info. Once an execution exists, it can complete termination while the terminating notification is still cleaning up, so this may wait for that cleanup
                     cleanupOutputBuffer(newState);
 
                     // Update failed tasks counter
                     if (newState == FAILED) {
                         failedTasks.update(1);
                     }
+
+                    // Acquiring taskHolderLock acts as a barrier for any in-flight tryCreateSqlTaskExecution;
+                    // close the published execution's V2 task memory outside the lock before freezing final task info.
+                    SqlTaskExecution taskExecution;
+                    synchronized (taskHolderLock) {
+                        taskExecution = taskHolderReference.get().getTaskExecution();
+                    }
+                    if (taskExecution != null) {
+                        V2TaskMemory v2TaskMemory = taskExecution.getTaskContext().getV2TaskMemory();
+                        if (v2TaskMemory != null) {
+                            try {
+                                v2TaskMemory.close();
+                            }
+                            catch (Exception e) {
+                                log.warn(e, "Error closing V2 task memory for task %s", SqlTask.this.taskId);
+                            }
+                        }
+                    }
+
                     // store final task info
                     boolean finished = false;
                     synchronized (taskHolderLock) {
