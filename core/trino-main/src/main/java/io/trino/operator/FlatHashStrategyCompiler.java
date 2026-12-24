@@ -85,6 +85,7 @@ import static io.trino.operator.InterpretedHashGenerator.createPagePrefixHashGen
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.BLOCK_POSITION_NOT_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationArgumentConvention.FLAT;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.BLOCK_BUILDER;
+import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.DEFAULT_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FAIL_ON_NULL;
 import static io.trino.spi.function.InvocationConvention.InvocationReturnConvention.FLAT_RETURN;
 import static io.trino.spi.function.InvocationConvention.simpleConvention;
@@ -102,6 +103,7 @@ public final class FlatHashStrategyCompiler
     static final int COLUMNS_PER_CHUNK = 500;
 
     private final LoadingCache<List<Type>, FlatHashStrategy> flatHashStrategies;
+    private final LoadingCache<CacheKey, FlatRowCodec> flatRowCodecs;
     private final NullSafeHashCompiler nullSafeHashCompiler;
 
     @Inject
@@ -113,11 +115,25 @@ public final class FlatHashStrategyCompiler
                         .recordStats()
                         .maximumSize(1000),
                 CacheLoader.from(key -> compileFlatHashStrategy(key, typeOperators)));
+        this.flatRowCodecs = buildNonEvictableCache(
+                CacheBuilder.newBuilder()
+                        .maximumSize(1000),
+                CacheLoader.from(key -> compile(key.types(), typeOperators, key.mode())));
     }
 
     public FlatHashStrategy getFlatHashStrategy(List<Type> types)
     {
         return flatHashStrategies.getUnchecked(ImmutableList.copyOf(types));
+    }
+
+    public FlatJoinKeyStrategy getFlatJoinKeyStrategy(List<Type> types)
+    {
+        return (FlatJoinKeyStrategy) flatRowCodecs.getUnchecked(new CacheKey(ImmutableList.copyOf(types), Mode.EQUAL));
+    }
+
+    public FlatRowCodec getFlatRowCodec(List<Type> types)
+    {
+        return flatRowCodecs.getUnchecked(new CacheKey(ImmutableList.copyOf(types), Mode.CODEC));
     }
 
     public InterpretedHashGenerator getInterpretedHashGenerator(List<Type> types)
@@ -140,10 +156,43 @@ public final class FlatHashStrategyCompiler
     @VisibleForTesting
     public static FlatHashStrategy compileFlatHashStrategy(List<Type> types, TypeOperators typeOperators)
     {
+        return (FlatHashStrategy) compile(types, typeOperators, Mode.IDENTICAL);
+    }
+
+    @VisibleForTesting
+    public static FlatJoinKeyStrategy compileFlatJoinKeyStrategy(List<Type> types, TypeOperators typeOperators)
+    {
+        return (FlatJoinKeyStrategy) compile(types, typeOperators, Mode.EQUAL);
+    }
+
+    @VisibleForTesting
+    public static FlatRowCodec compileFlatRowCodec(List<Type> types, TypeOperators typeOperators)
+    {
+        return compile(types, typeOperators, Mode.CODEC);
+    }
+
+    private static FlatRowCodec compile(List<Type> types, TypeOperators typeOperators, Mode mode)
+    {
         List<KeyField> keyFields = new ArrayList<>();
         int fixedOffset = 0;
         for (int i = 0; i < types.size(); i++) {
             Type type = types.get(i);
+            // a codec only reads and writes, so it binds no operator a non-comparable type lacks
+            MethodHandle compareFlatBlockMethod = switch (mode) {
+                case CODEC -> null;
+                case IDENTICAL -> typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL));
+                case EQUAL -> typeOperators.getEqualOperator(type, simpleConvention(DEFAULT_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL));
+            };
+            MethodHandle hashFlatMethod = null;
+            MethodHandle hashBlockMethod = null;
+            if (mode != Mode.CODEC) {
+                hashFlatMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT));
+                hashBlockMethod = typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL));
+            }
+            MethodHandle equalFlatFlatMethod = null;
+            if (mode == Mode.EQUAL) {
+                equalFlatFlatMethod = typeOperators.getEqualOperator(type, simpleConvention(DEFAULT_ON_NULL, FLAT, FLAT));
+            }
             keyFields.add(new KeyField(
                     i,
                     type,
@@ -151,9 +200,10 @@ public final class FlatHashStrategyCompiler
                     fixedOffset + 1,
                     typeOperators.getReadValueOperator(type, simpleConvention(BLOCK_BUILDER, FLAT)),
                     typeOperators.getReadValueOperator(type, simpleConvention(FLAT_RETURN, BLOCK_POSITION_NOT_NULL)),
-                    typeOperators.getIdenticalOperator(type, simpleConvention(FAIL_ON_NULL, FLAT, BLOCK_POSITION_NOT_NULL)),
-                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, FLAT)),
-                    typeOperators.getHashCodeOperator(type, simpleConvention(FAIL_ON_NULL, BLOCK_POSITION_NOT_NULL))));
+                    compareFlatBlockMethod,
+                    equalFlatFlatMethod,
+                    hashFlatMethod,
+                    hashBlockMethod));
             fixedOffset += 1 + type.getFlatFixedSize();
         }
 
@@ -163,7 +213,7 @@ public final class FlatHashStrategyCompiler
         // generate a separate class for each chunk of 500 types to avoid hitting the JVM method size and constant pool limits
         boolean singleChunkClass = keyFields.size() <= COLUMNS_PER_CHUNK;
         for (List<KeyField> chunk : Lists.partition(keyFields, COLUMNS_PER_CHUNK)) {
-            chunkClasses.add(compileFlatHashStrategyChunk(callSiteBinder, chunk, chunkNumber, singleChunkClass));
+            chunkClasses.add(compileFlatHashStrategyChunk(callSiteBinder, chunk, chunkNumber, singleChunkClass, mode));
             chunkNumber++;
         }
 
@@ -177,16 +227,17 @@ public final class FlatHashStrategyCompiler
                     bindChunkMethod(callSiteBinder, definedChunk, chunkClass.getTotalVariableWidth()),
                     bindChunkMethod(callSiteBinder, definedChunk, chunkClass.readFlatChunk()),
                     bindChunkMethod(callSiteBinder, definedChunk, chunkClass.writeFlatChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.identicalMethodChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.hashBlockChunk()),
-                    bindChunkMethod(callSiteBinder, definedChunk, chunkClass.hashFlatChunk())));
+                    bindOptionalChunkMethod(callSiteBinder, definedChunk, chunkClass.compareFlatBlockChunk()),
+                    bindOptionalChunkMethod(callSiteBinder, definedChunk, chunkClass.equalFlatFlatChunk()),
+                    bindOptionalChunkMethod(callSiteBinder, definedChunk, chunkClass.hashBlockChunk()),
+                    bindOptionalChunkMethod(callSiteBinder, definedChunk, chunkClass.hashFlatChunk())));
         }
 
         ClassDefinition definition = new ClassDefinition(
                 a(PUBLIC, FINAL),
-                makeClassName("FlatHashStrategy"),
+                makeClassName(mode.interfaceType().getSimpleName()),
                 type(Object.class),
-                type(FlatHashStrategy.class));
+                type(mode.interfaceType()));
 
         // the 'types' field is not used, but it makes debugging easier
         // this is an instance field because a static field doesn't seem to show up in the IntelliJ debugger
@@ -210,12 +261,17 @@ public final class FlatHashStrategyCompiler
 
         generateReadFlat(definition, chunkBindings);
         generateWriteFlat(definition, chunkBindings);
-        generateIdenticalMethod(definition, chunkBindings);
-        generateHashBlock(definition, chunkBindings);
-        generateHashFlat(definition, chunkBindings, singleChunkClass);
+        if (mode != Mode.CODEC) {
+            generateCompareFlatBlock(definition, chunkBindings, mode);
+            generateHashBlock(definition, chunkBindings);
+            generateHashFlat(definition, chunkBindings, singleChunkClass);
+        }
+        if (mode == Mode.EQUAL) {
+            generateEqualFlatFlat(definition, chunkBindings);
+        }
 
         try {
-            return defineHiddenClass(definition, FlatHashStrategy.class, callSiteBinder.getClassData())
+            return defineHiddenClass(definition, mode.interfaceType(), callSiteBinder.getClassData())
                     .getConstructor()
                     .newInstance();
         }
@@ -224,7 +280,7 @@ public final class FlatHashStrategyCompiler
         }
     }
 
-    private static ChunkClass compileFlatHashStrategyChunk(CallSiteBinder callSiteBinder, List<KeyField> keyFields, int chunkNumber, boolean singleChunkClass)
+    private static ChunkClass compileFlatHashStrategyChunk(CallSiteBinder callSiteBinder, List<KeyField> keyFields, int chunkNumber, boolean singleChunkClass, Mode mode)
     {
         ClassDefinition definition = new ClassDefinition(
                 a(PUBLIC, FINAL),
@@ -237,14 +293,22 @@ public final class FlatHashStrategyCompiler
         MethodDefinition getTotalVariableWidthChunk = generateGetTotalVariableWidthChunk(definition, keyFields, callSiteBinder);
         MethodDefinition readFlatChunk = generateReadFlatChunk(definition, keyFields, callSiteBinder);
         MethodDefinition writeFlatChunk = generateWriteFlatChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition identicalChunkMethod = generateIdenticalChunkMethod(definition, keyFields, callSiteBinder);
-        MethodDefinition hashBlockChunk = generateHashBlockChunk(definition, keyFields, callSiteBinder);
-        MethodDefinition hashFlatChunk;
-        if (singleChunkClass) {
-            hashFlatChunk = generateHashFlatSingleChunk(definition, keyFields, callSiteBinder);
+        MethodDefinition compareFlatBlockChunk = null;
+        MethodDefinition hashBlockChunk = null;
+        MethodDefinition hashFlatChunk = null;
+        if (mode != Mode.CODEC) {
+            compareFlatBlockChunk = generateCompareFlatBlockChunk(definition, keyFields, callSiteBinder, mode);
+            hashBlockChunk = generateHashBlockChunk(definition, keyFields, callSiteBinder);
+            if (singleChunkClass) {
+                hashFlatChunk = generateHashFlatSingleChunk(definition, keyFields, callSiteBinder);
+            }
+            else {
+                hashFlatChunk = generateHashFlatMultiChunk(definition, keyFields, callSiteBinder);
+            }
         }
-        else {
-            hashFlatChunk = generateHashFlatMultiChunk(definition, keyFields, callSiteBinder);
+        MethodDefinition equalFlatFlatChunk = null;
+        if (mode == Mode.EQUAL) {
+            equalFlatFlatChunk = generateEqualFlatFlatChunk(definition, keyFields, callSiteBinder);
         }
 
         return new ChunkClass(
@@ -252,7 +316,8 @@ public final class FlatHashStrategyCompiler
                 getTotalVariableWidthChunk,
                 readFlatChunk,
                 writeFlatChunk,
-                identicalChunkMethod,
+                compareFlatBlockChunk,
+                equalFlatFlatChunk,
                 hashBlockChunk,
                 hashFlatChunk);
     }
@@ -569,7 +634,7 @@ public final class FlatHashStrategyCompiler
                 .ifFalse(writeNonNullFlat);
     }
 
-    private static void generateIdenticalMethod(ClassDefinition definition, List<ChunkBindings> chunkBindings)
+    private static void generateCompareFlatBlock(ClassDefinition definition, List<ChunkBindings> chunkBindings, Mode mode)
     {
         Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
         Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
@@ -579,7 +644,7 @@ public final class FlatHashStrategyCompiler
         Parameter rightPosition = arg("rightPosition", type(int.class));
         MethodDefinition methodDefinition = definition.declareMethod(
                 a(PUBLIC),
-                "valueIdentical",
+                mode.compareFlatBlockMethodName(),
                 type(boolean.class),
                 leftFixedChunk,
                 leftFixedOffset,
@@ -592,7 +657,7 @@ public final class FlatHashStrategyCompiler
         body.append(leftVariableChunkOffset.set(invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset)));
         for (ChunkBindings chunk : chunkBindings) {
             // leftVariableChunkOffset = Chunk.valueIdentical(leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition);
-            body.append(leftVariableChunkOffset.set(invoke(chunk.identicalMethodChunk(), "valueIdentical", leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition)));
+            body.append(leftVariableChunkOffset.set(invoke(chunk.compareFlatBlockChunk(), mode.compareFlatBlockMethodName(), leftFixedChunk, leftFixedOffset, leftVariableChunk, leftVariableChunkOffset, rightBlocks, rightPosition)));
             // if (leftVariableChunkOffset < 0) {
             //    return false;
             // }
@@ -603,7 +668,7 @@ public final class FlatHashStrategyCompiler
         body.append(constantTrue().ret());
     }
 
-    private static MethodDefinition generateIdenticalChunkMethod(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
+    private static MethodDefinition generateCompareFlatBlockChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder, Mode mode)
     {
         Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
         Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
@@ -613,7 +678,7 @@ public final class FlatHashStrategyCompiler
         Parameter rightPosition = arg("rightPosition", type(int.class));
         MethodDefinition methodDefinition = definition.declareMethod(
                 a(PUBLIC, STATIC),
-                "valueIdentical",
+                mode.compareFlatBlockMethodName(),
                 type(int.class),
                 leftFixedChunk,
                 leftFixedOffset,
@@ -625,23 +690,23 @@ public final class FlatHashStrategyCompiler
         // leftVariableChunkOffset = FlatHashStrategyCompiler.checkVariableWidthOffsetArgument(leftVariableChunkOffset)
         body.append(leftVariableChunkOffset.set(invokeStatic(FlatHashStrategyCompiler.class, "checkVariableWidthOffsetArgument", int.class, leftVariableChunkOffset)));
 
-        // identical methods are generated once per type and take the field offsets as
+        // comparison methods are generated once per type and take the field offsets as
         // arguments, so runs of same-typed fields share a single helper
-        Map<Type, MethodDefinition> identicalMethods = new HashMap<>();
+        Map<Type, MethodDefinition> comparisonMethods = new HashMap<>();
         Scope scope = methodDefinition.getScope();
         for (FieldRun run : partitionIntoRuns(keyFields)) {
             KeyField first = run.first();
-            MethodDefinition identicalMethod = identicalMethods.computeIfAbsent(first.type(), _ -> {
+            MethodDefinition comparisonMethod = comparisonMethods.computeIfAbsent(first.type(), _ -> {
                 if (first.type().isFlatVariableWidth()) {
-                    return generateVariableWidthIdenticalMethod(definition, first, callSiteBinder, identicalMethods.size());
+                    return generateVariableWidthComparisonMethod(definition, first, callSiteBinder, mode, comparisonMethods.size());
                 }
-                return generateFixedWidthIdenticalMethod(definition, first, callSiteBinder, identicalMethods.size());
+                return generateFixedWidthComparisonMethod(definition, first, callSiteBinder, mode, comparisonMethods.size());
             });
             if (run.size() < LOOP_THRESHOLD) {
                 for (KeyField keyField : run.fields()) {
-                    body.append(identicalField(
+                    body.append(comparisonField(
                             keyField,
-                            identicalMethod,
+                            comparisonMethod,
                             add(leftFixedOffset, constantInt(keyField.fieldFixedOffset())),
                             add(leftFixedOffset, constantInt(keyField.fieldIsNullOffset())),
                             rightBlocks.getElement(keyField.index()),
@@ -662,9 +727,9 @@ public final class FlatHashStrategyCompiler
                         .update(new BytecodeBlock()
                                 .append(channel.increment())
                                 .append(fieldOffset.set(add(fieldOffset, constantInt(run.fixedOffsetStride())))))
-                        .body(identicalField(
+                        .body(comparisonField(
                                 first,
-                                identicalMethod,
+                                comparisonMethod,
                                 fieldOffset,
                                 add(fieldOffset, constantInt(run.isNullOffsetDelta())),
                                 rightBlocks.getElement(channel),
@@ -680,9 +745,9 @@ public final class FlatHashStrategyCompiler
         return methodDefinition;
     }
 
-    private static BytecodeNode identicalField(
+    private static BytecodeNode comparisonField(
             KeyField keyField,
-            MethodDefinition identicalMethod,
+            MethodDefinition comparisonMethod,
             BytecodeExpression fieldFixedOffset,
             BytecodeExpression fieldIsNullOffset,
             BytecodeExpression rightBlock,
@@ -691,13 +756,13 @@ public final class FlatHashStrategyCompiler
             Parameter leftVariableChunkOffset,
             Parameter rightPosition)
     {
-        // variable width identical methods take leftVariableChunk and leftVariableChunkOffset arguments, while
+        // variable width comparison methods take leftVariableChunk and leftVariableChunkOffset arguments, while
         // fixed width types omit those arguments entirely. Variable width methods return -1 for false, otherwise
         // they return the current variableWidthOffset which will be >= 0
         if (keyField.type().isFlatVariableWidth()) {
             return new BytecodeBlock()
-                    // leftVariableChunkOffset = identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)
-                    .append(leftVariableChunkOffset.set(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)))
+                    // leftVariableChunkOffset = comparisonMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)
+                    .append(leftVariableChunkOffset.set(invokeStatic(comparisonMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset, rightBlock, rightPosition)))
                     // if (leftVariableChunkOffset < 0) {
                     //    return -1;
                     // }
@@ -705,15 +770,15 @@ public final class FlatHashStrategyCompiler
                             .condition(lessThan(leftVariableChunkOffset, constantInt(0)))
                             .ifTrue(constantInt(-1).ret()));
         }
-        // if (!identicalMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition)) {
+        // if (!comparisonMethod(leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition)) {
         //   return -1;
         // }
         return new IfStatement()
-                .condition(invokeStatic(identicalMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition))
+                .condition(invokeStatic(comparisonMethod, leftFixedChunk, fieldFixedOffset, fieldIsNullOffset, rightBlock, rightPosition))
                 .ifFalse(constantInt(-1).ret());
     }
 
-    private static MethodDefinition generateFixedWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, int typeId)
+    private static MethodDefinition generateFixedWidthComparisonMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, Mode mode, int typeId)
     {
         checkArgument(!keyField.type().isFlatVariableWidth(), "type is not fixed width");
 
@@ -724,7 +789,7 @@ public final class FlatHashStrategyCompiler
         Parameter rightPosition = arg("rightPosition", type(int.class));
         MethodDefinition methodDefinition = definition.declareMethod(
                 a(PUBLIC, STATIC),
-                "valueIdenticalType" + typeId,
+                mode.compareFlatBlockMethodName() + "Type" + typeId,
                 type(boolean.class),
                 leftFixedChunk,
                 fieldFixedOffset,
@@ -738,11 +803,12 @@ public final class FlatHashStrategyCompiler
         Variable rightIsNull = scope.declareVariable("rightIsNull", body, rightBlock.invoke("isNull", boolean.class, rightPosition));
 
         // if (leftIsNull) {
-        //     return rightIsNull;
+        //     return rightIsNull;    // IDENTICAL
+        //     return false;          // EQUAL
         // }
         body.append(new IfStatement()
                 .condition(leftIsNull)
-                .ifTrue(rightIsNull.ret()));
+                .ifTrue(mode.nullMatchesNull() ? rightIsNull.ret() : constantFalse().ret()));
 
         // if (rightIsNull) {
         //     return false;
@@ -752,8 +818,8 @@ public final class FlatHashStrategyCompiler
                 .ifTrue(constantFalse().ret()));
 
         body.append(invoke(
-                callSiteBinder.bind(keyField.identicalFlatBlockMethod()),
-                "identical",
+                callSiteBinder.bind(keyField.compareFlatBlockMethod()),
+                "compare",
                 leftFixedChunk,
                 fieldFixedOffset,
                 constantNull(byte[].class),
@@ -764,7 +830,7 @@ public final class FlatHashStrategyCompiler
         return methodDefinition;
     }
 
-    private static MethodDefinition generateVariableWidthIdenticalMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, int typeId)
+    private static MethodDefinition generateVariableWidthComparisonMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, Mode mode, int typeId)
     {
         checkArgument(keyField.type().isFlatVariableWidth(), "type is not variable width");
 
@@ -777,7 +843,7 @@ public final class FlatHashStrategyCompiler
         Parameter rightPosition = arg("rightPosition", type(int.class));
         MethodDefinition methodDefinition = definition.declareMethod(
                 a(PUBLIC, STATIC),
-                "valueIdenticalType" + typeId,
+                mode.compareFlatBlockMethodName() + "Type" + typeId,
                 type(int.class),
                 leftFixedChunk,
                 fieldFixedOffset,
@@ -793,11 +859,12 @@ public final class FlatHashStrategyCompiler
         Variable rightIsNull = scope.declareVariable("rightIsNull", body, rightBlock.invoke("isNull", boolean.class, rightPosition));
 
         // if (leftIsNull) {
-        //    return rightIsNull ? leftVariableChunkOffset : -1;
+        //    return rightIsNull ? leftVariableChunkOffset : -1;    // IDENTICAL
+        //    return -1;                                            // EQUAL
         // }
         body.append(new IfStatement()
                 .condition(leftIsNull)
-                .ifTrue(inlineIf(rightIsNull, leftVariableChunkOffset, constantInt(-1)).ret()));
+                .ifTrue(mode.nullMatchesNull() ? inlineIf(rightIsNull, leftVariableChunkOffset, constantInt(-1)).ret() : constantInt(-1).ret()));
 
         // if (rightIsNull) {
         //     return -1;
@@ -806,15 +873,15 @@ public final class FlatHashStrategyCompiler
                 .condition(rightIsNull)
                 .ifTrue(constantInt(-1).ret()));
 
-        // if (identical(leftFixedChunk, fieldFixedOffset, leftVariableChunk, leftVariableOffset, rightBlock, rightPosition)) {
+        // if (operator(leftFixedChunk, fieldFixedOffset, leftVariableChunk, leftVariableOffset, rightBlock, rightPosition)) {
         //   return leftVariableOffset + type.getFlatVariableWidthLength(leftFixedChunk, fieldFixedOffset);
         // }
         // else {
         //   return -1;
         // }
         body.append(new IfStatement().condition(invoke(
-                        callSiteBinder.bind(keyField.identicalFlatBlockMethod()),
-                        "identical",
+                        callSiteBinder.bind(keyField.compareFlatBlockMethod()),
+                        "compare",
                         leftFixedChunk,
                         fieldFixedOffset,
                         leftVariableChunk,
@@ -827,6 +894,239 @@ public final class FlatHashStrategyCompiler
                         leftFixedChunk,
                         fieldFixedOffset)).ret())
                 .ifFalse(constantInt(-1).ret()));
+        return methodDefinition;
+    }
+
+    private static void generateEqualFlatFlat(ClassDefinition definition, List<ChunkBindings> chunkBindings)
+    {
+        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
+        Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
+        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
+        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", type(int.class));
+        Parameter rightFixedChunk = arg("rightFixedChunk", type(byte[].class));
+        Parameter rightFixedOffset = arg("rightFixedOffset", type(int.class));
+        Parameter rightVariableChunk = arg("rightVariableChunk", type(byte[].class));
+        Parameter rightVariableChunkOffset = arg("rightVariableChunkOffset", type(int.class));
+        MethodDefinition methodDefinition = definition.declareMethod(
+                a(PUBLIC),
+                "flatValueEqual",
+                type(boolean.class),
+                leftFixedChunk,
+                leftFixedOffset,
+                leftVariableChunk,
+                leftVariableChunkOffset,
+                rightFixedChunk,
+                rightFixedOffset,
+                rightVariableChunk,
+                rightVariableChunkOffset);
+        BytecodeBlock body = methodDefinition.getBody();
+        Scope scope = methodDefinition.getScope();
+
+        // both variable width offsets travel between the chunks packed in one long, which is negative once a key differs
+        // variableChunkOffsets = FlatHashStrategyCompiler.packVariableWidthOffsets(leftVariableChunkOffset, rightVariableChunkOffset)
+        Variable variableChunkOffsets = scope.declareVariable(
+                "variableChunkOffsets",
+                body,
+                invokeStatic(FlatHashStrategyCompiler.class, "packVariableWidthOffsets", long.class, leftVariableChunkOffset, rightVariableChunkOffset));
+        for (ChunkBindings chunk : chunkBindings) {
+            // variableChunkOffsets = Chunk.flatValueEqual(leftFixedChunk, leftFixedOffset, leftVariableChunk, rightFixedChunk, rightFixedOffset, rightVariableChunk, variableChunkOffsets);
+            body.append(variableChunkOffsets.set(invoke(
+                    chunk.equalFlatFlatChunk(),
+                    "flatValueEqual",
+                    leftFixedChunk,
+                    leftFixedOffset,
+                    leftVariableChunk,
+                    rightFixedChunk,
+                    rightFixedOffset,
+                    rightVariableChunk,
+                    variableChunkOffsets)));
+            // if (variableChunkOffsets < 0) {
+            //    return false;
+            // }
+            body.append(new IfStatement()
+                    .condition(lessThan(variableChunkOffsets, constantLong(0)))
+                    .ifTrue(constantFalse().ret()));
+        }
+        body.append(constantTrue().ret());
+    }
+
+    private static MethodDefinition generateEqualFlatFlatChunk(ClassDefinition definition, List<KeyField> keyFields, CallSiteBinder callSiteBinder)
+    {
+        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
+        Parameter leftFixedOffset = arg("leftFixedOffset", type(int.class));
+        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
+        Parameter rightFixedChunk = arg("rightFixedChunk", type(byte[].class));
+        Parameter rightFixedOffset = arg("rightFixedOffset", type(int.class));
+        Parameter rightVariableChunk = arg("rightVariableChunk", type(byte[].class));
+        Parameter variableChunkOffsets = arg("variableChunkOffsets", type(long.class));
+        MethodDefinition methodDefinition = definition.declareMethod(
+                a(PUBLIC, STATIC),
+                "flatValueEqual",
+                type(long.class),
+                leftFixedChunk,
+                leftFixedOffset,
+                leftVariableChunk,
+                rightFixedChunk,
+                rightFixedOffset,
+                rightVariableChunk,
+                variableChunkOffsets);
+        BytecodeBlock body = methodDefinition.getBody();
+        Scope scope = methodDefinition.getScope();
+        FlatFlatSides sides = new FlatFlatSides(
+                leftFixedChunk,
+                leftVariableChunk,
+                scope.declareVariable("leftVariableChunkOffset", body, invokeStatic(FlatHashStrategyCompiler.class, "unpackLeftVariableWidthOffset", int.class, variableChunkOffsets)),
+                rightFixedChunk,
+                rightVariableChunk,
+                scope.declareVariable("rightVariableChunkOffset", body, invokeStatic(FlatHashStrategyCompiler.class, "unpackRightVariableWidthOffset", int.class, variableChunkOffsets)));
+
+        // equal methods are generated once per type and take the field offsets as
+        // arguments, so runs of same-typed fields share a single helper
+        Map<Type, MethodDefinition> equalMethods = new HashMap<>();
+        for (FieldRun run : partitionIntoRuns(keyFields)) {
+            KeyField first = run.first();
+            MethodDefinition equalMethod = equalMethods.computeIfAbsent(first.type(), _ -> generateEqualFlatFlatTypeMethod(definition, first, callSiteBinder, equalMethods.size()));
+            if (run.size() < LOOP_THRESHOLD) {
+                for (KeyField keyField : run.fields()) {
+                    body.append(equalFlatFlatField(
+                            callSiteBinder,
+                            keyField,
+                            equalMethod,
+                            add(leftFixedOffset, constantInt(keyField.fieldFixedOffset())),
+                            add(rightFixedOffset, constantInt(keyField.fieldFixedOffset())),
+                            keyField.fieldIsNullOffset() - keyField.fieldFixedOffset(),
+                            sides));
+                }
+            }
+            else {
+                Variable remaining = scope.getOrCreateTempVariable(int.class);
+                Variable leftFieldOffset = scope.getOrCreateTempVariable(int.class);
+                Variable rightFieldOffset = scope.getOrCreateTempVariable(int.class);
+                body.append(new ForLoop()
+                        .initialize(new BytecodeBlock()
+                                .append(remaining.set(constantInt(run.size())))
+                                .append(leftFieldOffset.set(add(leftFixedOffset, constantInt(first.fieldFixedOffset()))))
+                                .append(rightFieldOffset.set(add(rightFixedOffset, constantInt(first.fieldFixedOffset())))))
+                        .condition(greaterThan(remaining, constantInt(0)))
+                        .update(new BytecodeBlock()
+                                .append(remaining.set(subtract(remaining, constantInt(1))))
+                                .append(leftFieldOffset.set(add(leftFieldOffset, constantInt(run.fixedOffsetStride()))))
+                                .append(rightFieldOffset.set(add(rightFieldOffset, constantInt(run.fixedOffsetStride())))))
+                        .body(equalFlatFlatField(callSiteBinder, first, equalMethod, leftFieldOffset, rightFieldOffset, run.isNullOffsetDelta(), sides)));
+                scope.releaseTempVariableForReuse(rightFieldOffset);
+                scope.releaseTempVariableForReuse(leftFieldOffset);
+                scope.releaseTempVariableForReuse(remaining);
+            }
+        }
+        body.append(invokeStatic(FlatHashStrategyCompiler.class, "packVariableWidthOffsets", long.class, sides.leftVariableChunkOffset(), sides.rightVariableChunkOffset()).ret());
+        return methodDefinition;
+    }
+
+    private record FlatFlatSides(
+            Parameter leftFixedChunk,
+            Parameter leftVariableChunk,
+            Variable leftVariableChunkOffset,
+            Parameter rightFixedChunk,
+            Parameter rightVariableChunk,
+            Variable rightVariableChunkOffset) {}
+
+    private static BytecodeNode equalFlatFlatField(
+            CallSiteBinder callSiteBinder,
+            KeyField keyField,
+            MethodDefinition equalMethod,
+            BytecodeExpression leftFieldFixedOffset,
+            BytecodeExpression rightFieldFixedOffset,
+            int isNullOffsetDelta,
+            FlatFlatSides sides)
+    {
+        // if (!equalMethod(leftFixedChunk, leftFieldFixedOffset, leftFieldIsNullOffset, leftVariableChunk, leftVariableChunkOffset,
+        //         rightFixedChunk, rightFieldFixedOffset, rightFieldIsNullOffset, rightVariableChunk, rightVariableChunkOffset)) {
+        //     return -1;
+        // }
+        BytecodeBlock block = new BytecodeBlock()
+                .append(new IfStatement()
+                        .condition(invokeStatic(
+                                equalMethod,
+                                sides.leftFixedChunk(),
+                                leftFieldFixedOffset,
+                                add(leftFieldFixedOffset, constantInt(isNullOffsetDelta)),
+                                sides.leftVariableChunk(),
+                                sides.leftVariableChunkOffset(),
+                                sides.rightFixedChunk(),
+                                rightFieldFixedOffset,
+                                add(rightFieldFixedOffset, constantInt(isNullOffsetDelta)),
+                                sides.rightVariableChunk(),
+                                sides.rightVariableChunkOffset()))
+                        .ifFalse(constantLong(-1).ret()));
+        if (keyField.type().isFlatVariableWidth()) {
+            // equal values are never NULL, so both sides hold variable width data to step over
+            // leftVariableChunkOffset += type.getFlatVariableWidthLength(leftFixedChunk, leftFieldFixedOffset);
+            // rightVariableChunkOffset += type.getFlatVariableWidthLength(rightFixedChunk, rightFieldFixedOffset);
+            block.append(sides.leftVariableChunkOffset().set(add(sides.leftVariableChunkOffset(), constantType(callSiteBinder, keyField.type()).invoke(
+                    "getFlatVariableWidthLength",
+                    int.class,
+                    sides.leftFixedChunk(),
+                    leftFieldFixedOffset))));
+            block.append(sides.rightVariableChunkOffset().set(add(sides.rightVariableChunkOffset(), constantType(callSiteBinder, keyField.type()).invoke(
+                    "getFlatVariableWidthLength",
+                    int.class,
+                    sides.rightFixedChunk(),
+                    rightFieldFixedOffset))));
+        }
+        return block;
+    }
+
+    private static MethodDefinition generateEqualFlatFlatTypeMethod(ClassDefinition definition, KeyField keyField, CallSiteBinder callSiteBinder, int typeId)
+    {
+        Parameter leftFixedChunk = arg("leftFixedChunk", type(byte[].class));
+        Parameter leftFieldFixedOffset = arg("leftFieldFixedOffset", type(int.class));
+        Parameter leftFieldIsNullOffset = arg("leftFieldIsNullOffset", type(int.class));
+        Parameter leftVariableChunk = arg("leftVariableChunk", type(byte[].class));
+        Parameter leftVariableChunkOffset = arg("leftVariableChunkOffset", type(int.class));
+        Parameter rightFixedChunk = arg("rightFixedChunk", type(byte[].class));
+        Parameter rightFieldFixedOffset = arg("rightFieldFixedOffset", type(int.class));
+        Parameter rightFieldIsNullOffset = arg("rightFieldIsNullOffset", type(int.class));
+        Parameter rightVariableChunk = arg("rightVariableChunk", type(byte[].class));
+        Parameter rightVariableChunkOffset = arg("rightVariableChunkOffset", type(int.class));
+        MethodDefinition methodDefinition = definition.declareMethod(
+                a(PUBLIC, STATIC),
+                "flatValueEqualType" + typeId,
+                type(boolean.class),
+                leftFixedChunk,
+                leftFieldFixedOffset,
+                leftFieldIsNullOffset,
+                leftVariableChunk,
+                leftVariableChunkOffset,
+                rightFixedChunk,
+                rightFieldFixedOffset,
+                rightFieldIsNullOffset,
+                rightVariableChunk,
+                rightVariableChunkOffset);
+        BytecodeBlock body = methodDefinition.getBody();
+
+        // a NULL never equals anything
+        // if (leftFixedChunk[leftFieldIsNullOffset] != 0 || rightFixedChunk[rightFieldIsNullOffset] != 0) {
+        //     return false;
+        // }
+        body.append(new IfStatement()
+                .condition(notEqual(leftFixedChunk.getElement(leftFieldIsNullOffset).cast(int.class), constantInt(0)))
+                .ifTrue(constantFalse().ret()));
+        body.append(new IfStatement()
+                .condition(notEqual(rightFixedChunk.getElement(rightFieldIsNullOffset).cast(int.class), constantInt(0)))
+                .ifTrue(constantFalse().ret()));
+
+        body.append(invoke(
+                callSiteBinder.bind(keyField.equalFlatFlatMethod()),
+                "equal",
+                leftFixedChunk,
+                leftFieldFixedOffset,
+                leftVariableChunk,
+                leftVariableChunkOffset,
+                rightFixedChunk,
+                rightFieldFixedOffset,
+                rightVariableChunk,
+                rightVariableChunkOffset)
+                .ret());
         return methodDefinition;
     }
 
@@ -1179,6 +1479,24 @@ public final class FlatHashStrategyCompiler
         return variableWidthOffset;
     }
 
+    @UsedByGeneratedCode
+    public static long packVariableWidthOffsets(int leftVariableWidthOffset, int rightVariableWidthOffset)
+    {
+        return ((long) checkVariableWidthOffsetArgument(leftVariableWidthOffset) << 32) | checkVariableWidthOffsetArgument(rightVariableWidthOffset);
+    }
+
+    @UsedByGeneratedCode
+    public static int unpackLeftVariableWidthOffset(long variableWidthOffsets)
+    {
+        return (int) (variableWidthOffsets >>> 32);
+    }
+
+    @UsedByGeneratedCode
+    public static int unpackRightVariableWidthOffset(long variableWidthOffsets)
+    {
+        return (int) variableWidthOffsets;
+    }
+
     /**
      * Consecutive fields with the same type, consecutive channels, and uniform offset
      * strides. Long runs are generated as loops over incremented offsets, so the chunk
@@ -1242,6 +1560,56 @@ public final class FlatHashStrategyCompiler
                 field.fieldIsNullOffset() - field.fieldFixedOffset() == first.fieldIsNullOffset() - first.fieldFixedOffset();
     }
 
+    /**
+     * What a compiled strategy does beyond reading and writing flat rows.
+     */
+    private enum Mode
+    {
+        /**
+         * Reads and writes only, so it binds no operator that a non-comparable type lacks.
+         */
+        CODEC(FlatRowCodec.class, null),
+        /**
+         * Hashes and compares with {@code IS NOT DISTINCT FROM}: NULL matches NULL, at the top
+         * level and nested, and NaN matches NaN.
+         */
+        IDENTICAL(FlatHashStrategy.class, "valueIdentical"),
+        /**
+         * Hashes and compares with SQL {@code =}, as a join matches keys: a NULL at any level makes
+         * the comparison NULL, which does not match, and NaN matches nothing.
+         */
+        EQUAL(FlatJoinKeyStrategy.class, "valueEqual");
+
+        private final Class<? extends FlatRowCodec> interfaceType;
+        private final String compareFlatBlockMethodName;
+
+        Mode(Class<? extends FlatRowCodec> interfaceType, String compareFlatBlockMethodName)
+        {
+            this.interfaceType = interfaceType;
+            this.compareFlatBlockMethodName = compareFlatBlockMethodName;
+        }
+
+        public Class<? extends FlatRowCodec> interfaceType()
+        {
+            return interfaceType;
+        }
+
+        public String compareFlatBlockMethodName()
+        {
+            return compareFlatBlockMethodName;
+        }
+
+        public boolean nullMatchesNull()
+        {
+            return this == IDENTICAL;
+        }
+    }
+
+    private record CacheKey(List<Type> types, Mode mode) {}
+
+    /**
+     * The compare, equal and hash operators are null when the mode does not use them.
+     */
     private record KeyField(
             int index,
             Type type,
@@ -1249,16 +1617,21 @@ public final class FlatHashStrategyCompiler
             int fieldFixedOffset,
             MethodHandle readFlatMethod,
             MethodHandle writeFlatMethod,
-            MethodHandle identicalFlatBlockMethod,
+            MethodHandle compareFlatBlockMethod,
+            MethodHandle equalFlatFlatMethod,
             MethodHandle hashFlatMethod,
             MethodHandle hashBlockMethod) {}
 
+    /**
+     * The compare, equal and hash methods are null when the mode does not generate them.
+     */
     private record ChunkClass(
             ClassDefinition definition,
             MethodDefinition getTotalVariableWidth,
             MethodDefinition readFlatChunk,
             MethodDefinition writeFlatChunk,
-            MethodDefinition identicalMethodChunk,
+            MethodDefinition compareFlatBlockChunk,
+            MethodDefinition equalFlatFlatChunk,
             MethodDefinition hashBlockChunk,
             MethodDefinition hashFlatChunk) {}
 
@@ -1266,9 +1639,18 @@ public final class FlatHashStrategyCompiler
             Binding getTotalVariableWidth,
             Binding readFlatChunk,
             Binding writeFlatChunk,
-            Binding identicalMethodChunk,
+            Binding compareFlatBlockChunk,
+            Binding equalFlatFlatChunk,
             Binding hashBlockChunk,
             Binding hashFlatChunk) {}
+
+    private static Binding bindOptionalChunkMethod(CallSiteBinder callSiteBinder, Class<?> chunkClass, MethodDefinition method)
+    {
+        if (method == null) {
+            return null;
+        }
+        return bindChunkMethod(callSiteBinder, chunkClass, method);
+    }
 
     private static Binding bindChunkMethod(CallSiteBinder callSiteBinder, Class<?> chunkClass, MethodDefinition method)
     {
