@@ -25,6 +25,7 @@ import io.trino.execution.TestingPageSourceProvider;
 import io.trino.execution.v2.spill.SpillStorage;
 import io.trino.operator.DirectExchangeClientSupplier;
 import io.trino.operator.FlatHashStrategyCompiler;
+import io.trino.operator.FlatSortCodecCompiler;
 import io.trino.operator.NullSafeHashCompiler;
 import io.trino.operator.PagesIndex;
 import io.trino.server.protocol.spooling.QueryDataEncoders;
@@ -119,6 +120,7 @@ public final class TestingV2LocalExecutionPlanner
                 exchangeClients,
                 new ExchangeManagerRegistry(noop(), noopTracer(), new SecretsResolver(ImmutableMap.of()), new ExchangeManagerConfig()),
                 orderingCompiler,
+                new FlatSortCodecCompiler(PLANNER_CONTEXT.getTypeOperators()),
                 hashCompiler,
                 new PagesIndex.TestingFactory(false),
                 new DynamicFilterConfig(),
