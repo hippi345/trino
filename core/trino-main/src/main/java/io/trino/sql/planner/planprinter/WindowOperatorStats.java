@@ -15,10 +15,8 @@ package io.trino.sql.planner.planprinter;
 
 import io.trino.operator.WindowInfo;
 import io.trino.operator.WindowInfo.DriverWindowInfo;
-import io.trino.spi.Mergeable;
 
 class WindowOperatorStats
-        implements Mergeable<WindowOperatorStats>
 {
     private final int activeDrivers;
     private final int totalDrivers;
@@ -27,7 +25,6 @@ class WindowOperatorStats
     private final double indexCountPerDriverSumSquaredDiffs;
     private final double partitionRowsSumSquaredDiffs;
     private final double rowCountPerDriverSumSquaredDiffs;
-    private final long totalRowCount;
     private final long totalIndexesCount;
     private final long totalPartitionsCount;
 
@@ -41,7 +38,6 @@ class WindowOperatorStats
         double sizeOfIndexesSumSquaredDiffs = 0.0;
         double indexCountPerDriverSumSquaredDiffs = 0.0;
         double rowCountPerDriverSumSquaredDiffs = 0.0;
-        long totalRowCount = 0;
         long totalIndexesCount = 0;
         long totalPartitionsCount = 0;
 
@@ -66,8 +62,6 @@ class WindowOperatorStats
                 partitionRowsSumSquaredDiffs += driverWindowInfo.getSumSquaredDifferencesSizeInPartition();
                 totalPartitionsCount += driverWindowInfo.getTotalPartitionsCount();
 
-                totalRowCount += driverWindowInfo.getTotalRowsCount();
-
                 positionsInIndexesSumSquaredDiffs += driverWindowInfo.getSumSquaredDifferencesPositionsOfIndex();
                 sizeOfIndexesSumSquaredDiffs += driverWindowInfo.getSumSquaredDifferencesSizeOfIndex();
                 totalIndexesCount += numberOfIndexes;
@@ -84,7 +78,6 @@ class WindowOperatorStats
                 sizeOfIndexesSumSquaredDiffs,
                 indexCountPerDriverSumSquaredDiffs,
                 rowCountPerDriverSumSquaredDiffs,
-                totalRowCount,
                 totalIndexesCount,
                 totalPartitionsCount,
                 activeDrivers,
@@ -126,7 +119,6 @@ class WindowOperatorStats
             double sizeOfIndexesSumSquaredDiffs,
             double indexCountPerDriverSumSquaredDiffs,
             double rowCountPerDriverSumSquaredDiffs,
-            long totalRowCount,
             long totalIndexesCount,
             long totalPartitionsCount,
             int activeDrivers,
@@ -137,27 +129,10 @@ class WindowOperatorStats
         this.sizeOfIndexesSumSquaredDiffs = sizeOfIndexesSumSquaredDiffs;
         this.indexCountPerDriverSumSquaredDiffs = indexCountPerDriverSumSquaredDiffs;
         this.rowCountPerDriverSumSquaredDiffs = rowCountPerDriverSumSquaredDiffs;
-        this.totalRowCount = totalRowCount;
         this.totalIndexesCount = totalIndexesCount;
         this.totalPartitionsCount = totalPartitionsCount;
         this.activeDrivers = activeDrivers;
         this.totalDrivers = totalDrivers;
-    }
-
-    @Override
-    public WindowOperatorStats mergeWith(WindowOperatorStats other)
-    {
-        return new WindowOperatorStats(
-                partitionRowsSumSquaredDiffs + other.partitionRowsSumSquaredDiffs,
-                positionsInIndexesSumSquaredDiffs + other.positionsInIndexesSumSquaredDiffs,
-                sizeOfIndexesSumSquaredDiffs + other.sizeOfIndexesSumSquaredDiffs,
-                indexCountPerDriverSumSquaredDiffs + other.indexCountPerDriverSumSquaredDiffs,
-                rowCountPerDriverSumSquaredDiffs + other.rowCountPerDriverSumSquaredDiffs,
-                totalRowCount + other.totalRowCount,
-                totalIndexesCount + other.totalIndexesCount,
-                totalPartitionsCount + other.totalPartitionsCount,
-                activeDrivers + other.activeDrivers,
-                totalDrivers + other.totalDrivers);
     }
 
     public double getIndexSizeStdDev()

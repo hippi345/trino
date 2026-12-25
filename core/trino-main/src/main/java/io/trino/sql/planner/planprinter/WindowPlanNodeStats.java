@@ -13,16 +13,22 @@
  */
 package io.trino.sql.planner.planprinter;
 
+import com.google.common.collect.ImmutableList;
 import io.airlift.units.DataSize;
 import io.airlift.units.Duration;
+import io.trino.operator.WindowInfo;
+import io.trino.operator.WindowInfo.DriverWindowInfo;
 import io.trino.sql.planner.plan.PlanNodeId;
 
+import java.util.List;
 import java.util.Map;
+
+import static java.util.Objects.requireNonNull;
 
 public class WindowPlanNodeStats
         extends PlanNodeStats
 {
-    private final WindowOperatorStats windowOperatorStats;
+    private final WindowInfo windowInfo;
 
     public WindowPlanNodeStats(
             PlanNodeId planNodeId,
@@ -35,7 +41,7 @@ public class WindowPlanNodeStats
             DataSize planNodeOutputDataSize,
             DataSize planNodeSpilledDataSize,
             Map<String, BasicOperatorStats> operatorStats,
-            WindowOperatorStats windowOperatorStats)
+            WindowInfo windowInfo)
     {
         super(planNodeId,
                 planNodeScheduledTime,
@@ -49,18 +55,32 @@ public class WindowPlanNodeStats
                 planNodeOutputDataSize,
                 planNodeSpilledDataSize,
                 operatorStats);
-        this.windowOperatorStats = windowOperatorStats;
+        this.windowInfo = requireNonNull(windowInfo, "windowInfo is null");
     }
 
     public WindowOperatorStats getWindowOperatorStats()
     {
-        return windowOperatorStats;
+        return WindowOperatorStats.create(windowInfo);
     }
 
     @Override
     public PlanNodeStats mergeWith(PlanNodeStats other)
     {
-        PlanNodeStats merged = super.mergeWith(other);
+        return mergeWith(ImmutableList.of(other));
+    }
+
+    @Override
+    public PlanNodeStats mergeWith(List<PlanNodeStats> others)
+    {
+        PlanNodeStats merged = super.mergeWith(others);
+
+        ImmutableList.Builder<DriverWindowInfo> driverWindowInfos = ImmutableList.builder();
+        driverWindowInfos.addAll(windowInfo.getWindowInfos());
+        for (PlanNodeStats other : others) {
+            if (other instanceof WindowPlanNodeStats windowOther) {
+                driverWindowInfos.addAll(windowOther.windowInfo.getWindowInfos());
+            }
+        }
 
         return new WindowPlanNodeStats(
                 merged.getPlanNodeId(),
@@ -73,6 +93,6 @@ public class WindowPlanNodeStats
                 merged.getPlanNodeOutputDataSize(),
                 merged.getPlanNodeSpilledDataSize(),
                 merged.operatorStats,
-                windowOperatorStats);
+                new WindowInfo(driverWindowInfos.build()));
     }
 }

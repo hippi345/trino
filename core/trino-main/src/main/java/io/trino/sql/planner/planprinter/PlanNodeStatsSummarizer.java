@@ -33,8 +33,10 @@ import java.util.Map;
 import java.util.Set;
 
 import static com.google.common.collect.Iterables.getLast;
+import static com.google.common.collect.Iterables.indexOf;
 import static io.airlift.units.DataSize.succinctBytes;
 import static io.trino.util.MoreMaps.mergeMaps;
+import static java.lang.Math.max;
 import static java.util.concurrent.TimeUnit.MILLISECONDS;
 import static java.util.concurrent.TimeUnit.NANOSECONDS;
 import static java.util.stream.Collectors.toList;
@@ -63,8 +65,12 @@ public final class PlanNodeStatsSummarizer
 
         ImmutableMap.Builder<PlanNodeId, PlanNodeStats> aggregatedStatsBuilder = ImmutableMap.builder();
         for (PlanNodeId planNodeId : groupedStats.keySet()) {
-            List<PlanNodeStats> groupedPlanNodeStats = groupedStats.get(planNodeId);
-            aggregatedStatsBuilder.put(planNodeId, groupedPlanNodeStats.get(0).mergeWith(groupedPlanNodeStats.subList(1, groupedPlanNodeStats.size())));
+            List<PlanNodeStats> groupedPlanNodeStats = new ArrayList<>(groupedStats.get(planNodeId));
+            // An aborted task can report plain stats for a node whose other tasks report window stats.
+            // The merge keeps the type of the stats it starts from, so start from window stats when there are any.
+            int windowStatsIndex = indexOf(groupedPlanNodeStats, WindowPlanNodeStats.class::isInstance);
+            PlanNodeStats mergeBase = groupedPlanNodeStats.remove(max(0, windowStatsIndex));
+            aggregatedStatsBuilder.put(planNodeId, mergeBase.mergeWith(groupedPlanNodeStats));
         }
         return aggregatedStatsBuilder.buildOrThrow();
     }
@@ -90,7 +96,7 @@ public final class PlanNodeStatsSummarizer
         Map<PlanNodeId, Long> planNodeBlockedMillis = new HashMap<>();
 
         Map<PlanNodeId, Map<String, BasicOperatorStats>> basicOperatorStats = new HashMap<>();
-        Map<PlanNodeId, WindowOperatorStats> windowNodeStats = new HashMap<>();
+        Map<PlanNodeId, WindowInfo> windowNodeInfos = new HashMap<>();
 
         for (PipelineStats pipelineStats : taskStats.pipelines()) {
             // Due to eventual consistently collected stats, these could be empty
@@ -170,7 +176,7 @@ public final class PlanNodeStatsSummarizer
 
                 // The only statistics we have for Window Functions are very low level, thus displayed only in VERBOSE mode
                 if (operatorStats.getInfo() instanceof WindowInfo windowInfo) {
-                    windowNodeStats.merge(planNodeId, WindowOperatorStats.create(windowInfo), WindowOperatorStats::mergeWith);
+                    windowNodeInfos.merge(planNodeId, windowInfo, WindowInfo::mergeWith);
                 }
             }
         }
@@ -189,7 +195,7 @@ public final class PlanNodeStatsSummarizer
             // and therefore only have scheduled time, but no output stats
             long outputPositions = planNodeOutputPositions.getOrDefault(planNodeId, 0L);
 
-            if (windowNodeStats.containsKey(planNodeId)) {
+            if (windowNodeInfos.containsKey(planNodeId)) {
                 nodeStats = new WindowPlanNodeStats(
                         planNodeId,
                         new Duration(planNodeScheduledMillis.get(planNodeId), MILLISECONDS),
@@ -201,7 +207,7 @@ public final class PlanNodeStatsSummarizer
                         succinctBytes(planNodeOutputBytes.getOrDefault(planNodeId, 0L)),
                         succinctBytes(planNodeSpilledDataSize.get(planNodeId)),
                         basicOperatorStats.get(planNodeId),
-                        windowNodeStats.get(planNodeId));
+                        windowNodeInfos.get(planNodeId));
             }
             else {
                 nodeStats = new PlanNodeStats(

@@ -250,6 +250,18 @@ public abstract class AbstractDistributedEngineOnlyQueries
     }
 
     @Test
+    public void testExplainAnalyzeVerboseWindow()
+    {
+        assertExplainAnalyze(
+                "EXPLAIN ANALYZE VERBOSE SELECT orderkey, rank() OVER (PARTITION BY custkey ORDER BY orderdate) FROM orders",
+                "Active Drivers: \\[ \\d+ / \\d+ ]",
+                "Index size: std\\.dev\\.: .* bytes, .* rows",
+                "Index count per driver: std\\.dev\\.: .*",
+                "Rows per driver: std\\.dev\\.: .*",
+                "Size of partition: std\\.dev\\.: .*");
+    }
+
+    @Test
     public void testExplainAnalyzeTopLevelTimes()
     {
         assertExplainAnalyze(
